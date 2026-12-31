@@ -34,6 +34,10 @@ jobs:
         with:
           go-version: '1.27.1'
           cache-dependency-path: cli/go.sum
+      # The test challenge (abc-001) pins this Node version.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.20.0'
       - run: git log -1 --format=%H && uname -m && go version
       - name: New and changed tests
         if: inputs.stage != 'full'
