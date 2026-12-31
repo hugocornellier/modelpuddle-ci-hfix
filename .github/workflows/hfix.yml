@@ -1,0 +1,103 @@
+name: hfix
+run-name: hfix ${{ inputs.stage }}
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        type: choice
+        options: [once, ten, full, build]
+        required: true
+permissions:
+  contents: read
+env:
+  GOTOOLCHAIN: local
+jobs:
+  tests:
+    if: inputs.stage != 'build'
+    strategy:
+      fail-fast: false
+      matrix:
+        line: ['036', '038']
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: cli
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/toolcall-cut-${{ matrix.line }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+          cache-dependency-path: cli/go.sum
+      - run: git log -1 --format=%H && uname -m && go version
+      - name: New and changed tests
+        if: inputs.stage != 'full'
+        env:
+          TIMES: ${{ inputs.stage == 'ten' && '10' || '1' }}
+        run: |
+          set -o pipefail
+          for i in $(seq 1 "$TIMES"); do
+            go test -race -count=1 -v -run '^TestToolCallParseErrorTakesCutToolCallMessages$' ./internal/ollama | tee a.log
+            go test -race -count=1 -v -run '^TestMalformedToolCallFromEngineParserContinuesTheRun$' ./internal/bench | tee b.log
+            grep -q '^--- PASS: TestToolCallParseErrorTakesCutToolCallMessages' a.log
+            grep -q '^--- PASS: TestMalformedToolCallFromEngineParserContinuesTheRun' b.log
+            test "$(grep -c '^    --- PASS' b.log)" = 13
+            echo "RUN $i of $TIMES PASSED"
+          done
+      - name: go vet
+        if: inputs.stage == 'full'
+        run: go vet ./...
+      - name: All tests
+        if: inputs.stage == 'full' && !cancelled()
+        run: go test -count=1 ./...
+      - name: All tests with the race detector
+        if: inputs.stage == 'full' && !cancelled()
+        run: go test -race -count=1 ./...
+  build:
+    if: inputs.stage == 'build'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {line: '036', base: 1ea6b200aa4e3d1ca4a803f229839a5daf1d5fa1, installed: 67620078d14ccfc9500437ea1123a54f9dd5ef1fd614858d224ccdf17152d02e}
+          - {line: '038', base: e15bff7482671fecbe447db2b0842dcd67dcf763, installed: 07914253f12f1848248462ed22f62982ce1d85ac11d63989aeadc83ce6568619}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/toolcall-cut-${{ matrix.line }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+          cache: false
+      - name: Build the base and the fix with the installed binary's command
+        run: |
+          mkdir "$RUNNER_TEMP/out"
+          clang --version; xcrun --show-sdk-version
+          build() {
+            if [ '${{ matrix.line }}' = 036 ]; then
+              (cd cli && go build -trimpath -ldflags "-X main.version=dev" -o "$1" ./cmd/puddle)
+            else
+              (cd cli && go build -trimpath -o "$1" ./cmd/puddle)
+            fi
+          }
+          build "$RUNNER_TEMP/out/puddle-${{ matrix.line }}-fixed"
+          fix=$(git rev-parse HEAD)
+          git checkout -q ${{ matrix.base }}
+          build "$RUNNER_TEMP/out/puddle-${{ matrix.line }}-base"
+          cd "$RUNNER_TEMP/out"
+          echo "fix commit $fix, installed sha256 ${{ matrix.installed }}"
+          shasum -a 256 *
+          for f in *; do ls -l "$f"; go version -m "$f" | grep -v '^.dep'; "./$f" --version; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: puddle-${{ matrix.line }}
+          path: ${{ runner.temp }}/out/*
